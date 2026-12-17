@@ -10,13 +10,8 @@ $SourceOUs = @(
     "OU=Users,OU=Dept2,DC=domain,DC=local"
 )
 
-# Список ДОСТУПНЫХ контроллеров (DMZ-контроллеры и недоступные — НЕ добавляем!)
-$DCs = @(
-    "DC01.domain.local",
-    "DC02.domain.local"
-)
-
-$DaysLimit = 90   # <-- порог неактивности в днях
+$DC        = "DC01.domain.local"   # <-- единственный контроллер для опроса
+$DaysLimit = 90                    # <-- порог неактивности в дней
 # --------------------------------
 
 Import-Module ActiveDirectory -ErrorAction Stop
@@ -24,64 +19,39 @@ Import-Module ActiveDirectory -ErrorAction Stop
 $Today      = Get-Date
 $CutoffDate = $Today.AddDays(-$DaysLimit)
 
-# Проверяем доступность каждого ДК из списка (непрерываем работу, если один лежит)
-$ReachableDCs = @()
-foreach ($DC in $DCs) {
-    if (Test-Connection -ComputerName $DC -Count 1 -Quiet) {
-        $ReachableDCs += $DC
-    } else {
-        Write-Warning "Контроллер $DC недоступен — пропускаем его в опросе"
-    }
-}
-
-if ($ReachableDCs.Count -eq 0) {
-    Write-Error "Ни один контроллер из списка недоступен. Работа прервана."
-    exit 1
-}
-
-Write-Host "Опрашиваем ДК: $($ReachableDCs -join ', ')" -ForegroundColor Cyan
-
-# Собираем пользователей из всех OU (без дубликатов, если OU вложены друг в друга)
+# Собираем пользователей из всех OU без дубликатов
 $Users = foreach ($OU in $SourceOUs) {
     Get-ADUser -Filter { Enabled -eq $true } -SearchBase $OU -Properties SamAccountName
 } | Sort-Object SamAccountName -Unique
 
-Write-Host "Найдено пользователей: $($Users.Count)`n" -ForegroundColor Cyan
+Write-Host "Найдено пользователей: $($Users.Count) | Опрос ДК: $DC | Порог: $DaysLimit дн.`n" -ForegroundColor Cyan
 
 foreach ($User in $Users) {
 
     $Sam = $User.SamAccountName
 
-    # --- Самый свежий lastLogon среди доступных ДК ---
-    $LastLogon = $null
-    foreach ($DC in $ReachableDCs) {
-        try {
-            $DCUser = Get-ADUser -Identity $Sam -Server $DC -Properties LastLogon -ErrorAction Stop
-            if ($DCUser.LastLogon) {
-                $LogonDT = [datetime]::FromFileTime($DCUser.LastLogon)
-                if (-not $LastLogon -or $LogonDT -gt $LastLogon) {
-                    $LastLogon = $LogonDT
-                }
-            }
-        } catch {
-            Write-Warning "Не удалось опросить $Sam на $DC : $_"
-        }
-    }
+    # Один запрос — оба атрибута сразу
+    $ADUser = Get-ADUser -Identity $Sam -Server $DC -Properties LastLogon, LastLogonTimestamp
 
-    # --- Дни неактивности ---
-    if ($LastLogon) {
-        $DaysInactive = [int](($Today - $LastLogon).TotalDays)
-    } else {
-        $DaysInactive = 9999   # никогда не входил
-    }
+    $LL  = if ($ADUser.LastLogon)          { [datetime]::FromFileTime($ADUser.LastLogon) }          else { $null }
+    $LTS = if ($ADUser.LastLogonTimestamp) { [datetime]::FromFileTime($ADUser.LastLogonTimestamp) } else { $null }
 
-    # --- Действие ---
-    if ($DaysInactive -le $DaysLimit) {
-        Write-Host ("{0,-20} | дней без активности: {1,-5} | АКТИВЕН, пропускаем" -f $Sam, $DaysInactive) -ForegroundColor Green
+    $LLDays  = if ($LL)  { [int](($Today - $LL).TotalDays)  } else { $null }
+    $LTSDays = if ($LTS) { [int](($Today - $LTS).TotalDays) } else { $null }
+
+    $LLStr  = if ($LL)  { "{0} ({1} дн.)" -f $LL.ToString("yyyy-MM-dd"),  $LLDays  } else { "— (никогда)" }
+    $LTSStr = if ($LTS) { "{0} ({1} дн.)" -f $LTS.ToString("yyyy-MM-dd"), $LTSDays } else { "— (никогда)" }
+
+    # Логика: блокируем ТОЛЬКО если ОБА превышают порог
+    # Если какой-то атрибут пустой (никогда не входил) — считаем его превысившим
+    $LLStale  = ($LLDays  -eq $null) -or ($LLDays  -gt $DaysLimit)
+    $LTSStale = ($LTSDays -eq $null) -or ($LTSDays -gt $DaysLimit)
+
+    if (-not ($LLStale -and $LTSStale)) {
+        Write-Host ("{0,-20} | LL: {1,-25} LTS: {2,-25} | АКТИВЕН, пропускаем" -f $Sam, $LLStr, $LTSStr) -ForegroundColor Green
     }
     else {
-        $LastLogonStr = if ($LastLogon) { $LastLogon.ToString("yyyy-MM-dd") } else { "никогда" }
-        Write-Host ("{0,-20} | дней без активности: {1,-5} | неактивен (последний вход: {2}) -> БЛОКИРУЕМ" -f $Sam, $DaysInactive, $LastLogonStr) -ForegroundColor Yellow
+        Write-Host ("{0,-20} | LL: {1,-25} LTS: {2,-25} | НЕАКТИВЕН -> БЛОКИРУЕМ" -f $Sam, $LLStr, $LTSStr) -ForegroundColor Yellow
 
         # === СТРОКА БЛОКИРОВКИ — закомментируй для теста ===
         Disable-ADAccount -Identity $Sam
